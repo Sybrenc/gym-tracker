@@ -526,4 +526,1027 @@
             <p id="import-summary-text" class="text-sm text-zinc-300 leading-relaxed">
                 Geldig back-upbestand gevonden. Hoe wil je de gegevens terugzetten?
             </p>
-            <div class="space-y-2 pt
+            <div class="space-y-2 pt-1">
+                <button type="button" onclick="applyImportedBackup('merge')" class="w-full py-3 px-4 rounded-2xl bg-brand-400 hover:bg-brand-300 text-zinc-950 font-extrabold text-sm transition">
+                    Samenvoegen met huidige data
+                </button>
+                <button type="button" onclick="applyImportedBackup('overwrite')" class="w-full py-3 px-4 rounded-2xl bg-surface-700 hover:bg-rose-600/90 text-white font-semibold text-sm transition">
+                    Huidige data overschrijven
+                </button>
+                <button type="button" onclick="closeImportModal()" class="w-full py-2.5 rounded-2xl text-zinc-400 hover:text-white font-medium text-xs transition">
+                    Annuleren
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        /**
+         * ============================================================================
+         * GYM TRACKER - APPLICATIE LOGICA & STATE MANAGEMENT
+         * ============================================================================
+         */
+
+        const STORAGE_KEYS = {
+            EXERCISES: 'gymtrack_nl_exercises_v1',
+            LOGS: 'gymtrack_nl_logs_v1'
+        };
+
+        // Standaard populaire krachttraining-oefeningen (zonder vooraf ingevulde logs)
+        const DEFAULT_EXERCISES = [
+            { id: 'ex-bench', name: 'Bench Press', muscle: 'Borst' },
+            { id: 'ex-squat', name: 'Squat', muscle: 'Benen' },
+            { id: 'ex-deadlift', name: 'Deadlift', muscle: 'Rug' },
+            { id: 'ex-ohp', name: 'Overhead Press', muscle: 'Schouders' },
+            { id: 'ex-row', name: 'Barbell Row', muscle: 'Rug' },
+            { id: 'ex-pullup', name: 'Pull-ups', muscle: 'Rug' },
+            { id: 'ex-bicep', name: 'Bicep Curls', muscle: 'Armen' },
+            { id: 'ex-tricep', name: 'Tricep Pushdowns', muscle: 'Armen' },
+            { id: 'ex-legpress', name: 'Leg Press', muscle: 'Benen' }
+        ];
+
+        // Applicatie state
+        let exercises = [];
+        let workoutLogs = [];
+        let currentTab = 'loggen';
+        let currentChartMetric = 'maxWeight'; // 'maxWeight' | 'est1RM' | 'volume'
+        let currentChartRange = '1m';         // '1m' | '3m' | '6m'
+        let progressChartInstance = null;
+        let toastTimeout = null;
+        let pendingImportData = null;
+
+        /**
+         * Hulpfunctie: Geeft lokale datum in YYYY-MM-DD formaat terug
+         */
+        function getFormattedDateOffset(daysAgo = 0) {
+            const d = new Date();
+            d.setDate(d.getDate() - daysAgo);
+            const year = d.getFullYear();
+            const month = String(d.getMonth() + 1).padStart(2, '0');
+            const day = String(d.getDate()).padStart(2, '0');
+            return `${year}-${month}-${day}`;
+        }
+
+        /**
+         * Hulpfunctie: Geeft de startdatum (YYYY-MM-DD) voor een periode ('1m', '3m', '6m')
+         */
+        function getCutoffDateForRange(range) {
+            const d = new Date();
+            if (range === '1m') d.setMonth(d.getMonth() - 1);
+            else if (range === '3m') d.setMonth(d.getMonth() - 3);
+            else if (range === '6m') d.setMonth(d.getMonth() - 6);
+
+            const year = d.getFullYear();
+            const month = String(d.getMonth() + 1).padStart(2, '0');
+            const day = String(d.getDate()).padStart(2, '0');
+            return `${year}-${month}-${day}`;
+        }
+
+        /**
+         * Hulpfunctie: Formatteert YYYY-MM-DD naar leesbare Nederlandse datum (bijv. "12 dec")
+         */
+        function formatDutchDate(dateStr, includeYear = false) {
+            const today = getFormattedDateOffset(0);
+            const yesterday = getFormattedDateOffset(1);
+            if (dateStr === today) return 'Vandaag';
+            if (dateStr === yesterday) return 'Gisteren';
+
+            const [y, m, d] = dateStr.split('-').map(Number);
+            const dateObj = new Date(y, m - 1, d);
+            const options = { day: 'numeric', month: 'short' };
+            if (includeYear) options.year = 'numeric';
+            return dateObj.toLocaleDateString('nl-NL', options);
+        }
+
+        /**
+         * Laadt data uit localStorage (begint schoon zonder voorbeeldlogs)
+         */
+        function loadAppData() {
+            try {
+                const storedEx = localStorage.getItem(STORAGE_KEYS.EXERCISES);
+                const storedLogs = localStorage.getItem(STORAGE_KEYS.LOGS);
+
+                if (storedEx) {
+                    exercises = JSON.parse(storedEx);
+                } else {
+                    exercises = [...DEFAULT_EXERCISES];
+                    saveExercises();
+                }
+
+                if (storedLogs) {
+                    workoutLogs = JSON.parse(storedLogs);
+                } else {
+                    workoutLogs = [];
+                    saveLogs();
+                }
+            } catch (err) {
+                console.error('Fout bij laden uit localStorage:', err);
+                exercises = [...DEFAULT_EXERCISES];
+                workoutLogs = [];
+            }
+        }
+
+        function saveExercises() {
+            try {
+                localStorage.setItem(STORAGE_KEYS.EXERCISES, JSON.stringify(exercises));
+            } catch (e) {
+                console.error('Kan oefeningen niet opslaan:', e);
+            }
+        }
+
+        function saveLogs() {
+            try {
+                localStorage.setItem(STORAGE_KEYS.LOGS, JSON.stringify(workoutLogs));
+            } catch (e) {
+                console.error('Kan logs niet opslaan:', e);
+            }
+        }
+
+        /**
+         * Toont een niet-blokkerende toast melding onder de header
+         */
+        function showToast(message, isError = false) {
+            const toast = document.getElementById('toast');
+            const msgEl = document.getElementById('toast-message');
+            const iconEl = document.getElementById('toast-icon');
+
+            msgEl.textContent = message;
+            if (isError) {
+                iconEl.className = 'w-6 h-6 rounded-full bg-rose-500/20 text-rose-400 flex items-center justify-center shrink-0';
+                iconEl.innerHTML = '<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>';
+            } else {
+                iconEl.className = 'w-6 h-6 rounded-full bg-brand-400/15 text-brand-400 flex items-center justify-center shrink-0';
+                iconEl.innerHTML = '<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/></svg>';
+            }
+
+            toast.classList.remove('opacity-0', '-translate-y-4', 'pointer-events-none');
+            toast.classList.add('opacity-100', 'translate-y-0');
+
+            clearTimeout(toastTimeout);
+            toastTimeout = setTimeout(() => {
+                toast.classList.remove('opacity-100', 'translate-y-0');
+                toast.classList.add('opacity-0', '-translate-y-4', 'pointer-events-none');
+            }, 2400);
+        }
+
+        /**
+         * Navigatie tussen de 3 hoofd-tabs ('loggen', 'voortgang', 'oefeningen')
+         */
+        function switchTab(tabName) {
+            currentTab = tabName;
+            const tabs = ['loggen', 'voortgang', 'oefeningen'];
+            const subtitles = {
+                loggen: 'Workout Logboek',
+                voortgang: 'Analyse & Grafieken',
+                oefeningen: 'Oefeningen Beheren'
+            };
+
+            document.getElementById('header-subtitle').textContent = subtitles[tabName];
+
+            tabs.forEach(t => {
+                const section = document.getElementById(`tab-${t}`);
+                const navBtn = document.getElementById(`nav-${t}`);
+                const pill = navBtn.querySelector('.nav-pill');
+
+                if (t === tabName) {
+                    section.classList.remove('hidden');
+                    navBtn.classList.remove('text-zinc-400');
+                    navBtn.classList.add('text-brand-400');
+                    pill.classList.remove('bg-transparent');
+                    pill.classList.add('bg-brand-400/15');
+                } else {
+                    section.classList.add('hidden');
+                    navBtn.classList.add('text-zinc-400');
+                    navBtn.classList.remove('text-brand-400');
+                    pill.classList.add('bg-transparent');
+                    pill.classList.remove('bg-brand-400/15');
+                }
+            });
+
+            if (tabName === 'voortgang') {
+                const logSelectVal = document.getElementById('log-exercise-select').value;
+                const progSelect = document.getElementById('progress-exercise-select');
+                if (logSelectVal && progSelect.querySelector(`option[value="${logSelectVal}"]`)) {
+                    progSelect.value = logSelectVal;
+                }
+                renderProgressTab();
+            } else if (tabName === 'oefeningen') {
+                renderExercisesTab();
+            } else if (tabName === 'loggen') {
+                renderTodaySessionSets();
+            }
+        }
+
+        /**
+         * Vult alle oefening-dropdowns in de applicatie
+         */
+        function populateExerciseDropdowns(selectIdToFocus = null) {
+            const logSelect = document.getElementById('log-exercise-select');
+            const progSelect = document.getElementById('progress-exercise-select');
+
+            const prevLogVal = selectIdToFocus || logSelect.value;
+            const prevProgVal = progSelect.value;
+
+            const optionsHtml = exercises.map(ex => 
+                `<option value="${ex.id}">${ex.name} (${ex.muscle})</option>`
+            ).join('');
+
+            logSelect.innerHTML = optionsHtml;
+            progSelect.innerHTML = optionsHtml;
+
+            if (prevLogVal && exercises.some(e => e.id === prevLogVal)) {
+                logSelect.value = prevLogVal;
+            }
+            if (prevProgVal && exercises.some(e => e.id === prevProgVal)) {
+                progSelect.value = prevProgVal;
+            }
+        }
+
+        /**
+         * ============================================================================
+         * TAB 1: LOGGEN LOGICA
+         * ============================================================================
+         */
+        function onLogExerciseChange() {
+            const exId = document.getElementById('log-exercise-select').value;
+            updateLastPerformanceHint(exId);
+            renderTodaySessionSets();
+        }
+
+        function updateLastPerformanceHint(exerciseId) {
+            const hintEl = document.getElementById('last-performance-text');
+            const logsForEx = workoutLogs
+                .filter(l => l.exerciseId === exerciseId)
+                .sort((a, b) => b.date.localeCompare(a.date) || b.timestamp - a.timestamp);
+
+            if (logsForEx.length === 0) {
+                hintEl.textContent = 'Nog geen eerdere sets gelogd voor deze oefening.';
+                return;
+            }
+
+            const latestDate = logsForEx[0].date;
+            const latestSessionSets = logsForEx.filter(l => l.date === latestDate);
+            const bestSet = latestSessionSets.reduce((best, curr) => curr.weight > best.weight ? curr : best, latestSessionSets[0]);
+
+            hintEl.innerHTML = `Laatste keer (<strong class="text-zinc-200">${formatDutchDate(latestDate)}</strong>): <strong class="text-brand-400">${bestSet.weight} kg × ${bestSet.reps} reps</strong>`;
+            
+            document.getElementById('input-weight').value = bestSet.weight;
+            document.getElementById('input-reps').value = bestSet.reps;
+        }
+
+        function adjustWeight(delta) {
+            const input = document.getElementById('input-weight');
+            let val = parseFloat(input.value) || 0;
+            val = Math.max(0, Math.round((val + delta) * 100) / 100);
+            input.value = val;
+        }
+
+        function adjustReps(delta) {
+            const input = document.getElementById('input-reps');
+            let val = parseInt(input.value, 10) || 1;
+            val = Math.max(1, val + delta);
+            input.value = val;
+        }
+
+        function setReps(value) {
+            document.getElementById('input-reps').value = value;
+        }
+
+        function logSet() {
+            const exerciseId = document.getElementById('log-exercise-select').value;
+            const date = document.getElementById('log-date').value;
+            const weight = parseFloat(document.getElementById('input-weight').value);
+            const reps = parseInt(document.getElementById('input-reps').value, 10);
+
+            if (!exerciseId) {
+                showToast('Selecteer eerst een oefening.', true);
+                return;
+            }
+            if (!date) {
+                showToast('Kies een geldige datum.', true);
+                return;
+            }
+            if (isNaN(weight) || weight < 0) {
+                showToast('Vul een geldig gewicht in (0 of hoger).', true);
+                return;
+            }
+            if (isNaN(reps) || reps < 1) {
+                showToast('Vul minimaal 1 repetitie in.', true);
+                return;
+            }
+
+            const newLog = {
+                id: 'log-' + Date.now() + '-' + Math.random().toString(36).substr(2, 5),
+                exerciseId,
+                date,
+                weight,
+                reps,
+                timestamp: Date.now()
+            };
+
+            workoutLogs.push(newLog);
+            saveLogs();
+
+            const exObj = exercises.find(e => e.id === exerciseId);
+            showToast(`Opgeslagen: ${exObj ? exObj.name : ''} (${weight}kg × ${reps})`);
+
+            renderTodaySessionSets();
+            updateLastPerformanceHint(exerciseId);
+        }
+
+        function renderTodaySessionSets() {
+            const exerciseId = document.getElementById('log-exercise-select').value;
+            const date = document.getElementById('log-date').value;
+            const listEl = document.getElementById('today-sets-list');
+            const countEl = document.getElementById('session-set-count');
+            const dateLabelEl = document.getElementById('session-date-label');
+
+            dateLabelEl.textContent = formatDutchDate(date, true);
+
+            const sessionSets = workoutLogs
+                .filter(l => l.exerciseId === exerciseId && l.date === date)
+                .sort((a, b) => a.timestamp - b.timestamp);
+
+            countEl.textContent = sessionSets.length;
+
+            if (sessionSets.length === 0) {
+                listEl.innerHTML = `
+                    <div class="text-center py-6 px-3 border border-dashed border-surface-700 rounded-2xl">
+                        <p class="text-xs text-zinc-400">Nog geen sets gelogd op ${formatDutchDate(date).toLowerCase()}.</p>
+                        <p class="text-[11px] text-zinc-500 mt-1">Stel gewicht en reps in en tik op 'SET OPSLAAN'.</p>
+                    </div>
+                `;
+                return;
+            }
+
+            listEl.innerHTML = sessionSets.map((set, idx) => {
+                const volume = Math.round(set.weight * set.reps);
+                return `
+                    <div class="flex items-center justify-between bg-surface-900/80 border border-surface-700/80 px-3.5 py-2.5 rounded-2xl">
+                        <div class="flex items-center gap-3">
+                            <span class="w-7 h-7 rounded-xl bg-surface-800 border border-surface-600 text-xs font-extrabold text-brand-400 flex items-center justify-center">
+                                ${idx + 1}
+                            </span>
+                            <div>
+                                <p class="text-sm font-bold text-white">${set.weight} kg <span class="text-zinc-500 font-normal">×</span> ${set.reps} reps</p>
+                                <p class="text-[11px] text-zinc-400">Volume: ${volume} kg</p>
+                            </div>
+                        </div>
+                        <button type="button" onclick="deleteLogSet('${set.id}')" aria-label="Verwijder set" class="p-2 text-zinc-500 hover:text-rose-400 active:scale-90 rounded-xl transition">
+                            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/></svg>
+                        </button>
+                    </div>
+                `;
+            }).join('');
+        }
+
+        function deleteLogSet(logId) {
+            workoutLogs = workoutLogs.filter(l => l.id !== logId);
+            saveLogs();
+            showToast('Set verwijderd');
+
+            if (currentTab === 'loggen') {
+                renderTodaySessionSets();
+                updateLastPerformanceHint(document.getElementById('log-exercise-select').value);
+            } else if (currentTab === 'voortgang') {
+                renderProgressTab();
+            }
+        }
+
+        /**
+         * ============================================================================
+         * TAB 2: VOORTGANG, GRAFIEKEN & GESCHIEDENIS
+         * ============================================================================
+         */
+        function setChartRange(range) {
+            currentChartRange = range;
+            const ranges = ['1m', '3m', '6m'];
+            const titles = {
+                '1m': 'Verloop (afgelopen maand)',
+                '3m': 'Verloop (afgelopen 3 maanden)',
+                '6m': 'Verloop (afgelopen 6 maanden)'
+            };
+
+            document.getElementById('chart-title').textContent = titles[range];
+
+            ranges.forEach(r => {
+                const btn = document.getElementById(`range-${r}`);
+                if (r === range) {
+                    btn.className = 'px-2.5 py-1 rounded-lg text-xs font-bold bg-brand-400 text-zinc-950 transition';
+                } else {
+                    btn.className = 'px-2.5 py-1 rounded-lg text-xs font-semibold text-zinc-400 hover:text-white transition';
+                }
+            });
+
+            renderProgressTab();
+        }
+
+        function setChartMetric(metric) {
+            currentChartMetric = metric;
+            const metrics = ['maxWeight', 'est1RM', 'volume'];
+            metrics.forEach(m => {
+                const btn = document.getElementById(`metric-${m}`);
+                if (m === metric) {
+                    btn.className = 'py-1.5 rounded-lg text-xs font-bold bg-surface-700 text-brand-400 transition';
+                } else {
+                    btn.className = 'py-1.5 rounded-lg text-xs font-semibold text-zinc-400 hover:text-white transition';
+                }
+            });
+            renderProgressTab();
+        }
+
+        function calculateEstimated1RM(weight, reps) {
+            if (reps === 1) return weight;
+            return Math.round(weight * (1 + reps / 30) * 10) / 10;
+        }
+
+        function renderProgressTab() {
+            const exerciseId = document.getElementById('progress-exercise-select').value;
+            const cutoffDate = getCutoffDateForRange(currentChartRange);
+
+            const logs = workoutLogs.filter(l => l.exerciseId === exerciseId && l.date >= cutoffDate);
+
+            const groupedByDate = {};
+            logs.forEach(log => {
+                if (!groupedByDate[log.date]) {
+                    groupedByDate[log.date] = [];
+                }
+                groupedByDate[log.date].push(log);
+            });
+
+            const sortedDatesAsc = Object.keys(groupedByDate).sort((a, b) => a.localeCompare(b));
+
+            let overallPR = 0;
+            let overallMax1RM = 0;
+
+            const sessionSummaries = sortedDatesAsc.map(date => {
+                const sets = groupedByDate[date].sort((a, b) => a.timestamp - b.timestamp);
+                let maxWeight = 0;
+                let max1RM = 0;
+                let totalVolume = 0;
+
+                sets.forEach(s => {
+                    if (s.weight > maxWeight) maxWeight = s.weight;
+                    const est1RM = calculateEstimated1RM(s.weight, s.reps);
+                    if (est1RM > max1RM) max1RM = est1RM;
+                    totalVolume += (s.weight * s.reps);
+                });
+
+                if (maxWeight > overallPR) overallPR = maxWeight;
+                if (max1RM > overallMax1RM) overallMax1RM = max1RM;
+
+                return {
+                    date,
+                    sets,
+                    maxWeight,
+                    max1RM,
+                    totalVolume: Math.round(totalVolume)
+                };
+            });
+
+            document.getElementById('stat-pr').textContent = `${overallPR} kg`;
+            document.getElementById('stat-1rm').textContent = `${overallMax1RM} kg`;
+            document.getElementById('stat-sessions').textContent = sessionSummaries.length;
+
+            renderChart(sessionSummaries);
+            renderHistoryList([...sessionSummaries].reverse());
+        }
+
+        function renderChart(sessionSummaries) {
+            const ctx = document.getElementById('progressChart').getContext('2d');
+
+            if (progressChartInstance) {
+                progressChartInstance.destroy();
+            }
+
+            const labels = sessionSummaries.map(s => formatDutchDate(s.date));
+            let datasetLabel = 'Max Gewicht (kg)';
+            let dataPoints = sessionSummaries.map(s => s.maxWeight);
+
+            if (currentChartMetric === 'est1RM') {
+                datasetLabel = 'Geschatte 1RM (kg)';
+                dataPoints = sessionSummaries.map(s => s.max1RM);
+            } else if (currentChartMetric === 'volume') {
+                datasetLabel = 'Totaal Volume (kg)';
+                dataPoints = sessionSummaries.map(s => s.totalVolume);
+            }
+
+            const gradient = ctx.createLinearGradient(0, 0, 0, 220);
+            gradient.addColorStop(0, 'rgba(250, 204, 21, 0.32)');
+            gradient.addColorStop(1, 'rgba(250, 204, 21, 0.0)');
+
+            progressChartInstance = new Chart(ctx, {
+                type: 'line',
+                data: {
+                    labels: labels.length ? labels : ['Geen data'],
+                    datasets: [{
+                        label: datasetLabel,
+                        data: dataPoints.length ? dataPoints : [0],
+                        borderColor: '#facc15',
+                        backgroundColor: gradient,
+                        borderWidth: 3,
+                        pointBackgroundColor: '#fde047',
+                        pointBorderColor: '#09090b',
+                        pointBorderWidth: 2,
+                        pointRadius: 5,
+                        pointHoverRadius: 7,
+                        fill: true,
+                        tension: 0.32
+                    }]
+                },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    interaction: {
+                        mode: 'index',
+                        intersect: false,
+                    },
+                    plugins: {
+                        legend: { display: false },
+                        tooltip: {
+                            backgroundColor: '#18181b',
+                            titleColor: '#fafafa',
+                            bodyColor: '#facc15',
+                            borderColor: '#3f3f46',
+                            borderWidth: 1,
+                            padding: 10,
+                            cornerRadius: 12,
+                            displayColors: false,
+                            callbacks: {
+                                label: function(context) {
+                                    return `${datasetLabel}: ${context.parsed.y} kg`;
+                                }
+                            }
+                        }
+                    },
+                    scales: {
+                        x: {
+                            grid: { color: 'rgba(63, 63, 70, 0.28)', drawBorder: false },
+                            ticks: { color: '#a1a1aa', font: { size: 11, family: 'Inter' } }
+                        },
+                        y: {
+                            grid: { color: 'rgba(63, 63, 70, 0.35)', drawBorder: false },
+                            ticks: {
+                                color: '#a1a1aa',
+                                font: { size: 11, family: 'Inter' },
+                                callback: (val) => val + ' kg'
+                            },
+                            beginAtZero: false
+                        }
+                    }
+                }
+            });
+        }
+
+        function renderHistoryList(reversedSessions) {
+            const container = document.getElementById('history-list');
+
+            if (reversedSessions.length === 0) {
+                container.innerHTML = `
+                    <div class="text-center py-8 px-4 border border-dashed border-surface-700 rounded-2xl">
+                        <p class="text-sm text-zinc-400">Geen gelogde sessies in deze periode.</p>
+                        <button type="button" onclick="switchTab('loggen')" class="mt-3 text-xs font-bold text-brand-400 hover:underline">
+                            Ga naar Loggen om je eerste set toe te voegen →
+                        </button>
+                    </div>
+                `;
+                return;
+            }
+
+            container.innerHTML = reversedSessions.map(session => {
+                const setsHtml = session.sets.map((s, idx) => `
+                    <div class="flex items-center justify-between py-1.5 px-2.5 rounded-xl bg-surface-800/80 text-xs">
+                        <div class="flex items-center gap-2">
+                            <span class="text-zinc-500 font-bold">Set ${idx + 1}:</span>
+                            <span class="font-bold text-white">${s.weight} kg</span>
+                            <span class="text-zinc-400">× ${s.reps} reps</span>
+                        </div>
+                        <button type="button" onclick="deleteLogSet('${s.id}')" title="Verwijder deze set" class="text-zinc-500 hover:text-rose-400 p-1 transition">
+                            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>
+                        </button>
+                    </div>
+                `).join('');
+
+                return `
+                    <div class="bg-surface-900/75 border border-surface-700/80 rounded-2xl p-3.5 space-y-2.5">
+                        <div class="flex items-center justify-between border-b border-surface-700/60 pb-2">
+                            <div>
+                                <p class="text-sm font-bold text-white">${formatDutchDate(session.date, true)}</p>
+                                <p class="text-[11px] text-zinc-400">${session.sets.length} sets • Volume: ${session.totalVolume} kg</p>
+                            </div>
+                            <span class="text-xs font-extrabold px-2.5 py-1 rounded-lg bg-brand-400/15 text-brand-400">
+                                Max: ${session.maxWeight} kg
+                            </span>
+                        </div>
+                        <div class="space-y-1.5">
+                            ${setsHtml}
+                        </div>
+                    </div>
+                `;
+            }).join('');
+        }
+
+        /**
+         * ============================================================================
+         * TAB 3: OEFENINGEN BEHEREN, BEWERKEN & MODALS
+         * ============================================================================
+         */
+        function renderExercisesTab() {
+            const searchQuery = document.getElementById('exercise-search').value.toLowerCase().trim();
+            const listEl = document.getElementById('exercises-list');
+            const countEl = document.getElementById('exercise-total-count');
+
+            const filtered = exercises.filter(ex => 
+                ex.name.toLowerCase().includes(searchQuery) || 
+                ex.muscle.toLowerCase().includes(searchQuery)
+            );
+
+            countEl.textContent = exercises.length;
+
+            if (filtered.length === 0) {
+                listEl.innerHTML = `<p class="text-center text-xs text-zinc-400 py-6">Geen oefeningen gevonden voor "${searchQuery}".</p>`;
+                return;
+            }
+
+            listEl.innerHTML = filtered.map(ex => {
+                const logCount = workoutLogs.filter(l => l.exerciseId === ex.id).length;
+                return `
+                    <div class="py-3 flex items-center justify-between gap-2">
+                        <div class="min-w-0 flex-1">
+                            <p class="text-sm font-bold text-white truncate">${ex.name}</p>
+                            <div class="flex items-center gap-2 mt-0.5">
+                                <span class="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-surface-700 text-zinc-300">${ex.muscle}</span>
+                                <span class="text-[11px] text-zinc-400">${logCount} gelogde sets</span>
+                            </div>
+                        </div>
+                        <div class="flex items-center gap-1.5 shrink-0">
+                            <button type="button" onclick="openEditExerciseModal('${ex.id}')" aria-label="Bewerk ${ex.name}" title="Naam of spiergroep wijzigen" class="p-2 rounded-xl bg-surface-700 hover:bg-surface-600 text-zinc-300 hover:text-brand-400 active:scale-95 transition">
+                                <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z"/>
+                                </svg>
+                            </button>
+                            <button type="button" onclick="selectExerciseAndGoToLog('${ex.id}')" class="px-3 py-2 rounded-xl bg-brand-400/15 hover:bg-brand-400/25 text-brand-400 text-xs font-bold transition">
+                                Loggen →
+                            </button>
+                        </div>
+                    </div>
+                `;
+            }).join('');
+        }
+
+        function selectExerciseAndGoToLog(exId) {
+            document.getElementById('log-exercise-select').value = exId;
+            onLogExerciseChange();
+            switchTab('loggen');
+        }
+
+        function createNewExercise(name, muscle) {
+            const trimmedName = name.trim();
+            if (!trimmedName) {
+                showToast('Vul een naam in voor de oefening.', true);
+                return null;
+            }
+
+            const exists = exercises.some(e => e.name.toLowerCase() === trimmedName.toLowerCase());
+            if (exists) {
+                showToast('Deze oefening bestaat al!', true);
+                return null;
+            }
+
+            const newEx = {
+                id: 'ex-custom-' + Date.now(),
+                name: trimmedName,
+                muscle: muscle || 'Overig'
+            };
+
+            exercises.unshift(newEx);
+            saveExercises();
+            populateExerciseDropdowns(newEx.id);
+            showToast(`'${trimmedName}' toegevoegd!`);
+            return newEx;
+        }
+
+        function addExerciseFromTab() {
+            const nameInput = document.getElementById('new-exercise-name');
+            const muscleInput = document.getElementById('new-exercise-muscle');
+
+            const created = createNewExercise(nameInput.value, muscleInput.value);
+            if (created) {
+                nameInput.value = '';
+                renderExercisesTab();
+                onLogExerciseChange();
+            }
+        }
+
+        // Bewerk oefening modal
+        function openEditExerciseModal(exId) {
+            const ex = exercises.find(e => e.id === exId);
+            if (!ex) return;
+
+            document.getElementById('edit-exercise-id').value = ex.id;
+            document.getElementById('edit-exercise-name').value = ex.name;
+            document.getElementById('edit-exercise-muscle').value = ex.muscle || 'Overig';
+
+            const modal = document.getElementById('edit-exercise-modal');
+            modal.classList.remove('hidden');
+            modal.classList.add('flex');
+            document.getElementById('edit-exercise-name').focus();
+        }
+
+        function closeEditExerciseModal() {
+            const modal = document.getElementById('edit-exercise-modal');
+            modal.classList.add('hidden');
+            modal.classList.remove('flex');
+        }
+
+        function saveEditedExercise() {
+            const exId = document.getElementById('edit-exercise-id').value;
+            const newName = document.getElementById('edit-exercise-name').value.trim();
+            const newMuscle = document.getElementById('edit-exercise-muscle').value;
+
+            if (!newName) {
+                showToast('Vul een naam in voor de oefening.', true);
+                return;
+            }
+
+            const duplicate = exercises.some(
+                e => e.id !== exId && e.name.toLowerCase() === newName.toLowerCase()
+            );
+            if (duplicate) {
+                showToast('Er bestaat al een andere oefening met deze naam.', true);
+                return;
+            }
+
+            const targetEx = exercises.find(e => e.id === exId);
+            if (!targetEx) return;
+
+            targetEx.name = newName;
+            targetEx.muscle = newMuscle || 'Overig';
+
+            saveExercises();
+            populateExerciseDropdowns();
+            renderExercisesTab();
+            closeEditExerciseModal();
+            showToast(`Oefening aangepast naar '${newName}'`);
+        }
+
+        // Quick Add Modal
+        function openQuickAddModal() {
+            const modal = document.getElementById('quick-add-modal');
+            modal.classList.remove('hidden');
+            modal.classList.add('flex');
+            document.getElementById('modal-exercise-name').focus();
+        }
+
+        function closeQuickAddModal() {
+            const modal = document.getElementById('quick-add-modal');
+            modal.classList.add('hidden');
+            modal.classList.remove('flex');
+            document.getElementById('modal-exercise-name').value = '';
+        }
+
+        function saveQuickAddExercise() {
+            const name = document.getElementById('modal-exercise-name').value;
+            const muscle = document.getElementById('modal-exercise-muscle').value;
+            const created = createNewExercise(name, muscle);
+            if (created) {
+                closeQuickAddModal();
+                onLogExerciseChange();
+            }
+        }
+
+        // Reset Modal
+        function openResetModal() {
+            const modal = document.getElementById('reset-modal');
+            modal.classList.remove('hidden');
+            modal.classList.add('flex');
+        }
+
+        function closeResetModal() {
+            const modal = document.getElementById('reset-modal');
+            modal.classList.add('hidden');
+            modal.classList.remove('flex');
+        }
+
+        function confirmResetData() {
+            localStorage.removeItem(STORAGE_KEYS.EXERCISES);
+            localStorage.removeItem(STORAGE_KEYS.LOGS);
+            loadAppData();
+            populateExerciseDropdowns();
+            onLogExerciseChange();
+            renderExercisesTab();
+            closeResetModal();
+            showToast('Alle gegevens zijn gewist!');
+        }
+
+        /**
+         * ============================================================================
+         * DATA EXPORT & IMPORT (JSON BACK-UP) & PERSISTENT STORAGE
+         * ============================================================================
+         */
+        async function requestPersistentStorage() {
+            const badge = document.getElementById('storage-persist-badge');
+            if (!badge) return;
+
+            try {
+                if (navigator.storage && navigator.storage.persist) {
+                    const isPersisted = await navigator.storage.persisted();
+                    if (isPersisted) {
+                        badge.textContent = 'Beschermd';
+                        badge.className = 'text-[11px] font-semibold px-2.5 py-1 rounded-full bg-brand-400/15 text-brand-400 shrink-0';
+                    } else {
+                        const granted = await navigator.storage.persist();
+                        if (granted) {
+                            badge.textContent = 'Beschermd';
+                            badge.className = 'text-[11px] font-semibold px-2.5 py-1 rounded-full bg-brand-400/15 text-brand-400 shrink-0';
+                        }
+                    }
+                }
+            } catch (err) {
+                console.warn('Persistent storage niet ondersteund:', err);
+            }
+        }
+
+        function exportBackupJSON() {
+            try {
+                const todayStr = getFormattedDateOffset(0);
+                const payload = {
+                    app: 'Gym Tracker',
+                    version: 1,
+                    exportedAt: new Date().toISOString(),
+                    exercises: exercises,
+                    workoutLogs: workoutLogs
+                };
+
+                const jsonString = JSON.stringify(payload, null, 2);
+                const blob = new Blob([jsonString], { type: 'application/json' });
+                const url = URL.createObjectURL(blob);
+
+                const link = document.createElement('a');
+                link.href = url;
+                link.download = `gym-tracker-backup-${todayStr}.json`;
+                document.body.appendChild(link);
+                link.click();
+                document.body.removeChild(link);
+                URL.revokeObjectURL(url);
+
+                showToast(`Back-up gedownload (${workoutLogs.length} sets)`);
+            } catch (err) {
+                console.error('Fout bij exporteren:', err);
+                showToast('Exporteren mislukt. Probeer het opnieuw.', true);
+            }
+        }
+
+        function triggerImportJSON() {
+            const fileInput = document.getElementById('import-json-input');
+            fileInput.value = '';
+            fileInput.click();
+        }
+
+        function handleImportFileSelect(event) {
+            const file = event.target.files && event.target.files[0];
+            if (!file) return;
+
+            const reader = new FileReader();
+            reader.onload = function(e) {
+                try {
+                    const parsed = JSON.parse(e.target.result);
+
+                    if (!parsed || !Array.isArray(parsed.exercises) || !Array.isArray(parsed.workoutLogs)) {
+                        showToast('Ongeldig back-upbestand: onjuiste structuur.', true);
+                        return;
+                    }
+
+                    const validExercises = parsed.exercises.filter(
+                        ex => ex && typeof ex.id === 'string' && typeof ex.name === 'string'
+                    );
+                    const validLogs = parsed.workoutLogs.filter(
+                        log => log && typeof log.exerciseId === 'string' && typeof log.date === 'string' && typeof log.weight === 'number' && typeof log.reps === 'number'
+                    );
+
+                    if (validExercises.length === 0 && validLogs.length === 0) {
+                        showToast('Het gekozen back-upbestand bevat geen bruikbare gegevens.', true);
+                        return;
+                    }
+
+                    pendingImportData = {
+                        exercises: validExercises,
+                        workoutLogs: validLogs
+                    };
+
+                    const summaryEl = document.getElementById('import-summary-text');
+                    summaryEl.innerHTML = `Back-up gevonden met <strong class="text-white">${validExercises.length} oefeningen</strong> en <strong class="text-brand-400">${validLogs.length} gelogde sets</strong>. Wil je deze samenvoegen met je huidige data of alles overschrijven?`;
+
+                    const modal = document.getElementById('import-modal');
+                    modal.classList.remove('hidden');
+                    modal.classList.add('flex');
+                } catch (err) {
+                    console.error('Fout bij lezen JSON:', err);
+                    showToast('Kan JSON-bestand niet lezen. Controleer het bestand.', true);
+                }
+            };
+
+            reader.onerror = function() {
+                showToast('Fout bij het openen van het bestand.', true);
+            };
+
+            reader.readAsText(file);
+        }
+
+        function closeImportModal() {
+            const modal = document.getElementById('import-modal');
+            modal.classList.add('hidden');
+            modal.classList.remove('flex');
+            pendingImportData = null;
+        }
+
+        function applyImportedBackup(mode) {
+            if (!pendingImportData) return;
+
+            if (mode === 'overwrite') {
+                exercises = pendingImportData.exercises.map(ex => ({
+                    id: ex.id,
+                    name: ex.name,
+                    muscle: ex.muscle || 'Overig'
+                }));
+                workoutLogs = pendingImportData.workoutLogs.map((log, idx) => ({
+                    id: log.id || `imp-${Date.now()}-${idx}`,
+                    exerciseId: log.exerciseId,
+                    date: log.date,
+                    weight: Number(log.weight),
+                    reps: Number(log.reps),
+                    timestamp: log.timestamp || (Date.now() + idx)
+                }));
+            } else {
+                const existingExIds = new Set(exercises.map(e => e.id));
+                const existingExNames = new Set(exercises.map(e => e.name.toLowerCase()));
+
+                pendingImportData.exercises.forEach(ex => {
+                    if (!existingExIds.has(ex.id) && !existingExNames.has(ex.name.toLowerCase())) {
+                        exercises.push({
+                            id: ex.id,
+                            name: ex.name,
+                            muscle: ex.muscle || 'Overig'
+                        });
+                        existingExIds.add(ex.id);
+                    }
+                });
+
+                const existingLogIds = new Set(workoutLogs.map(l => l.id));
+                pendingImportData.workoutLogs.forEach((log, idx) => {
+                    const logId = log.id || `imp-${Date.now()}-${idx}`;
+                    if (!existingLogIds.has(logId)) {
+                        workoutLogs.push({
+                            id: logId,
+                            exerciseId: log.exerciseId,
+                            date: log.date,
+                            weight: Number(log.weight),
+                            reps: Number(log.reps),
+                            timestamp: log.timestamp || (Date.now() + idx)
+                        });
+                        existingLogIds.add(logId);
+                    }
+                });
+            }
+
+            saveExercises();
+            saveLogs();
+
+            populateExerciseDropdowns();
+            onLogExerciseChange();
+            renderExercisesTab();
+            if (currentTab === 'voortgang') {
+                renderProgressTab();
+            }
+
+            const totalSetsCount = pendingImportData.workoutLogs.length;
+            closeImportModal();
+            showToast(mode === 'overwrite'
+                ? `Back-up hersteld (${totalSetsCount} sets geladen)!`
+                : `Back-up samengevoegd (${workoutLogs.length} sets totaal)!`
+            );
+        }
+
+        /**
+         * ============================================================================
+         * INITIALISATIE BIJ OPSTARTEN
+         * ============================================================================
+         */
+        window.addEventListener('DOMContentLoaded', () => {
+            loadAppData();
+            requestPersistentStorage();
+            
+            const todayStr = getFormattedDateOffset(0);
+            document.getElementById('log-date').value = todayStr;
+            document.getElementById('today-badge').textContent = new Date().toLocaleDateString('nl-NL', {
+                weekday: 'short',
+                day: 'numeric',
+                month: 'short'
+            });
+
+            populateExerciseDropdowns();
+            onLogExerciseChange();
+        });
+    </script>
+</body>
+</html>
